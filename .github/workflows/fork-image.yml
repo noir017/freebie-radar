@@ -139,7 +139,10 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
+          # 镜像默认只听容器内回环（HOST=127.0.0.1），compose 里同样要显式给 0.0.0.0；
+          # 关掉调度，冒烟时不去真实采集
           docker run -d --name radar -p 127.0.0.1:8788:8788 \
+            -e HOST=0.0.0.0 -e ENABLE_SCHEDULER=false \
             -e ADMIN_TOKEN="$(openssl rand -hex 16)" "$IMAGE@$DIGEST"
           for _ in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8788/health; then
