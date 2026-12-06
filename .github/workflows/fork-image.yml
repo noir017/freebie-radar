@@ -1,0 +1,200 @@
+name: Fork image
+
+# 上游只发布 amd64 镜像。这里按上游的版本 tag 在原生 runner 上分别构建
+# amd64 / arm64，各自起容器过一遍 /health，全部通过后再合成多架构镜像推到 GHCR。
+# 本仓库不改上游代码，只负责打包：源码每次都直接从上游检出。
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 上游的 tag / 分支 / SHA，留空取最新版本 tag
+        required: false
+        type: string
+      force:
+        description: 镜像已存在也重新构建
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: fork-image
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ZiChuanLan/freebie-radar
+  IMAGE: ghcr.io/${{ github.repository_owner }}/freebie-radar
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      sha: ${{ steps.plan.outputs.sha }}
+      tags: ${{ steps.plan.outputs.tags }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Pick upstream ref
+        id: ref
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          newest=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM.git" 'v*' \
+            | awk -F/ '{print $3}' | sort -V | tail -n1)
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
+          echo "ref=${INPUT_REF:-$newest}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.ref.outputs.ref }}
+          path: src
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide tags
+        id: plan
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+          NEWEST: ${{ steps.ref.outputs.newest }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          sha=$(git -C src rev-parse HEAD)
+          short=${sha::7}
+          version=$(jq -r .version src/package.json)
+          # 版本 tag 才打同名镜像 tag；只有最新的版本 tag 才移动 latest
+          tags="$IMAGE:$short"
+          if [[ "$REF" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]; then
+            tags="$tags $IMAGE:$REF"
+            [ "$REF" = "$NEWEST" ] && tags="$tags $IMAGE:latest"
+          fi
+          build=true
+          if [ "$FORCE" != "true" ] && docker buildx imagetools inspect "$IMAGE:$short" >/dev/null 2>&1; then
+            build=false
+            echo "::notice::$IMAGE:$short 已存在，跳过（手动运行可勾选 force 重建）"
+          fi
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "tags=$tags"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 先按 digest 推、不打 tag：冒烟没过就不会有任何 tag 指向它
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.title=freebie-radar
+            org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Smoke test
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker run -d --name radar -p 127.0.0.1:8788:8788 \
+            -e ADMIN_TOKEN="$(openssl rand -hex 16)" "$IMAGE@$DIGEST"
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8788/health; then
+              echo
+              docker rm -f radar >/dev/null
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs radar
+          exit 1
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  merge:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        working-directory: /tmp/digests
+        env:
+          TAGS: ${{ needs.resolve.outputs.tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          for t in $TAGS; do args+=(-t "$t"); done
+          docker buildx imagetools create "${args[@]}" $(printf "$IMAGE@sha256:%s " *)
+          {
+            echo "### 已推送镜像"
+            echo '```'
+            for t in $TAGS; do echo "$t"; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
